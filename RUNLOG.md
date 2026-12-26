@@ -7,3 +7,4 @@
 | 2026-12-27 01:53 | gemini-3.5-flash-lite | 0 | 0 | 0 | 0 | ok |
 | 2026-12-27 01:54 | gemini-3.5-flash-lite | 1 | 1 | 0 | 0 | ok |
 | 2026-12-27 02:53 | gemini-3.5-flash-lite | 4 | 4 | 0 | 0 | ok |
+| 2026-12-27 07:45 | gemini-3.5-flash-lite | 0 | 0 | 0 | 0 | cap_reached |
