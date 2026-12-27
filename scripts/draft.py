@@ -44,6 +44,7 @@ TERMS_PATH = os.path.join(ROOT, "customer_terms.txt")
 RUNLOG_PATH = os.path.join(ROOT, "RUNLOG.md")
 
 SYSTEM = """あなたは下書き担当です。厳守事項:
+- 前提が渡されたら必ず従う。前提と依頼が食い違ったら前提を優先する。
 - Web検索はしていない。記憶から書いている。断定しすぎない。
 - 事実と推測を分け、「推測」と明記する。
 - URLを書くときは、確実に存在すると言い切れないなら「(要確認)」を付ける。
@@ -52,6 +53,56 @@ SYSTEM = """あなたは下書き担当です。厳守事項:
 - 前置き・挨拶・「以下が下書きです」は書かない。"""
 
 PRICE_RE = re.compile(r"[¥￥]\s*[\d,]+|\d[\d,]{2,}\s*円")
+
+OUTPUT_SPECS = {
+    "提案": "出力: 件名3案／書き出し3案／本文300〜400字（宛名なし）／NG表現1つ／末尾に【事実】【方針】各3つ。実績数字は書かず要確認へ。",
+    "改善": "出力: 現状の課題1行／変更案2つ（変更前→変更後）／影響範囲／やらないこと1つ／末尾に【事実】【方針】各3つ。効果の数値は要確認へ。",
+    "発信": "出力: 書き出し1行（手を止めさせる）／本文150〜250字／締めの一文／末尾に【事実】【方針】各3つ。実績の自慢は書かず要確認へ。",
+    "学習": "出力: カード3枚（表＝問い1行／裏＝答え2行）／似た問題1問／末尾に【事実】【方針】各3つ。年号と用語の定義は要確認へ。字数は問わず短く。",
+}
+DEFAULT_SPEC = (
+    "出力: 見出し2〜3個／本文300〜400字／末尾に【事実】【方針】各3つ。"
+    "数値・日付・URLは要確認へ。"
+)
+TAG_RE = re.compile(r"^\s*[\[［【]\s*(提案|改善|発信|学習)\s*[\]］】]\s*")
+
+PREMISES = {
+    "発信": (
+        "Hub.craftは制作物を見せる場。読む人は「頼めるか」を判断している。\n"
+        "書くのは技術の説明ではなく、誰の何をどう短くしたか。\n"
+        "コードとプロトタイプは手段として1回だけ触れる。自慢しない。"
+    ),
+    "提案": (
+        "読むのは小規模店舗の店主。営業の文面だと分かった時点で読まれなくなる。\n"
+        "相手の困りごとを1つに絞り、こちらの作業範囲だけを書く。\n"
+        "実績は数字ではなく変化で書く。"
+    ),
+    "改善": (
+        "読むのは実装する人。感想ではなく手順が要る。\n"
+        "変更前と変更後を並べ、影響範囲を必ず書く。\n"
+        "効果の数値は書かない。"
+    ),
+    "学習": (
+        "読むのは翌日の自分。思い出せる形に閉じる。\n"
+        "問いは1行、答えは2行。説明を足さない。\n"
+        "用語の定義と年号は要確認へ回す。"
+    ),
+}
+
+FULLWIDTH = str.maketrans(
+    "０１２３４５６７８９－‐−ー　", "0123456789---- "
+)
+# 電話: 区切りは任意。前後が数字でないこと（長いIDの途中を拾わない）
+PHONE_RE = re.compile(r"(?<![\d-])0\d{1,4}[-  ]?\d{1,4}[-  ]?\d{3,4}(?![\d-])")
+# 郵便: 〒付き、または 3桁-4桁。前後が数字でないこと
+POSTAL_RE = re.compile(r"〒\s?\d{3}[- ]?\d{4}|(?<![\d-])\d{3}-\d{4}(?![\d-])")
+
+BLOCK_KEY = {
+    "顧客名": "b_name",
+    "金額": "b_price",
+    "電話番号": "b_phone",
+    "郵便番号": "b_postal",
+}
 
 
 class QuotaExhausted(Exception):
@@ -127,11 +178,24 @@ def get_or_create_daily_issue(s: requests.Session, repo: str, day: str) -> dict:
             return i
     body = (
         f"{day} の依頼箱。\n\n"
-        "使い方: このIssueに**コメントで依頼を1件ずつ**書く。\n"
-        "- 夜間（21:23 / 07:17 / 12:07）に最大5件まで下書きが付く\n"
-        "- 下書きには必ず「未検証」が付く。事実確認は朝に人が行う\n"
-        "- 顧客名・金額を書くと `blocked` になり生成されない（伏せて再投稿）\n"
-        "- 採用する下書きには `approved` を付ける。投稿は手動\n"
+        "依頼は**コメントに1件ずつ**。先頭にタグを1つ付ける。\n\n"
+        "```\n[提案] \n[改善] \n[発信] \n[学習] \n```\n"
+        "上の4行をコピーして、続けて依頼を書く。\n\n"
+        "- `[提案]` 提案文・営業文面\n"
+        "- `[改善]` サイト改善案\n"
+        "- `[発信]` Hub.craftの投稿\n"
+        "- `[学習]` 学習蔵の復習\n\n"
+        "**書かないもの。** 書くと止まるか、精度が落ちる。\n\n"
+        "| 種別 | 書き換え前 → 後 |\n|---|---|\n"
+        "| 顧客名 | `山田製作所` → `［顧客名］` ／ `ミナト物流の佐藤さん` → `［顧客名］の［担当者］` |\n"
+        "| 金額 | `月3,000円` → `月［金額］` ／ `初期費用50,000円` → `初期費用［金額］` |\n"
+        "| 日付 | `12月28日まで` → `［日付］まで` ／ `2027年1月5日締切` → `［日付］締切` |\n"
+        "| 住所 | `東京都渋谷区〇〇1-2-3` → `［住所］` ／ `横浜駅から徒歩5分` → `［最寄り］から徒歩［分数］` |\n"
+        "| 電話 | `03-1234-5678` → `［電話］` ／ `090-1234-5678` → `［電話］` |\n\n"
+        "`年末` `来月` など相対表現はそのままでよい。\n\n"
+        "タグ無しでも生成するが、出力の形が汎用になり精度が落ちる。\n\n"
+        "5件は上限。**明朝読める数だけ**出す。下書きは必ず未検証。"
+        "確認と投稿は朝に人が行う。採用は `approved`。\n"
     )
     r = gh(
         s,
@@ -183,14 +247,36 @@ def load_terms() -> list[str]:
     return terms
 
 
-def blocked_by(body: str, terms: list[str]) -> str | None:
+def parse_tag(body: str) -> tuple[str | None, str]:
+    """先頭タグを剥がして (系統, 本文) を返す。タグ無しは (None, 原文)。"""
+    m = TAG_RE.match(body)
+    if not m:
+        return None, body.strip()
+    return m.group(1), body[m.end():].strip()
+
+
+def valid_phone(m: re.Match) -> bool:
+    """10〜11桁、かつ2桁目が0でないものだけ電話とみなす。"""
+    digits = re.sub(r"\D", "", m.group(0))
+    return len(digits) in (10, 11) and digits[1] != "0"
+
+
+def blocked_by(body: str, terms: list[str]) -> tuple[str, str] | None:
+    """(種別, 検出文字列) を返す。該当なしは None。"""
     low = body.lower()
     for t in terms:
         if t.lower() in low:
-            return t
-    m = PRICE_RE.search(body)
+            return "顧客名", t
+    norm = body.translate(FULLWIDTH)
+    m = PRICE_RE.search(norm)
     if m:
-        return m.group(0)
+        return "金額", m.group(0)
+    for m in PHONE_RE.finditer(norm):
+        if valid_phone(m):
+            return "電話番号", m.group(0)
+    m = POSTAL_RE.search(norm)
+    if m:
+        return "郵便番号", m.group(0)
     return None
 
 
@@ -234,15 +320,17 @@ def append_runlog(counters: dict, result: str) -> None:
     now = datetime.now(JST).strftime("%Y-%m-%d %H:%M")
     line = (
         f"| {now} | {MODEL} | {counters['req']} | {counters['gen']} | "
-        f"{counters['blocked']} | {counters['fail']} | {result} |\n"
+        f"{counters['b_name']} | {counters['b_price']} | "
+        f"{counters['b_phone']} | {counters['b_postal']} | "
+        f"{counters['fail']} | {counters['untag']} | {result} |\n"
     )
     header = ""
     if not os.path.exists(RUNLOG_PATH):
         header = (
             "# RUNLOG\n\n"
             "実行ごとに自動追記。手で書かない。\n\n"
-            "| 実行時刻(JST) | モデル | 消費req | 生成 | blocked | 失敗 | 結果 |\n"
-            "|---|---|---|---|---|---|---|\n"
+            "| 実行時刻(JST) | モデル | 消費req | 生成 | 顧客名 | 金額 | 電話 | 郵便 | 失敗 | タグ無 | 結果 |\n"
+            "|---|---|---|---|---|---|---|---|---|---|---|\n"
         )
     with open(RUNLOG_PATH, "a", encoding="utf-8") as f:
         f.write(header + line)
@@ -257,7 +345,17 @@ def main() -> int:
         log("[fatal] GITHUB_TOKEN / GEMINI_API_KEY / GITHUB_REPOSITORY が不足")
         return 1
 
-    counters = {"req": 0, "gen": 0, "blocked": 0, "fail": 0}
+    counters = {
+        "req": 0,
+        "gen": 0,
+        "blocked": 0,
+        "fail": 0,
+        "untag": 0,
+        "b_name": 0,
+        "b_price": 0,
+        "b_phone": 0,
+        "b_postal": 0,
+    }
     result = "ok"
     streak = 0
     s = gh_session(gh_token)
@@ -282,31 +380,41 @@ def main() -> int:
         for idx, c in enumerate(todo):
             body = (c.get("body") or "").strip()
             author = (c.get("user") or {}).get("login", "?")
+            tag, body = parse_tag(body)
             if not body:
                 continue
 
             hit = blocked_by(body, terms)
             if hit:
+                kind, val = hit
                 s.post(
                     f"https://api.github.com/repos/{repo}/issues/{num}/comments",
                     json={
                         "body": (
                             f"{BLOCK_MARKER}\n"
                             f"**blocked: 顧客情報を含むため生成しませんでした**\n"
-                            f"検出: `{hit}`\n\n"
+                            f"検出（{kind}）: `{val}`\n\n"
                             "伏せるか、伏せた文面で再投稿してください。"
                         )
                     },
                     timeout=HTTP_TIMEOUT,
                 )
                 counters["blocked"] += 1
-                log(f"[blocked] @{author}: {hit}")
+                counters[BLOCK_KEY.get(kind, "b_name")] += 1
+                log(f"[blocked] @{author}: {kind} {val}")
                 continue
 
+            spec = OUTPUT_SPECS.get(tag or "", DEFAULT_SPEC)
+            if tag is None:
+                counters["untag"] += 1
+            premise = PREMISES.get(tag or "", "")
             prompt = (
                 f"依頼者: @{author}\n"
-                f"依頼内容:\n{body[:4000]}\n\n"
-                "上記への下書きを書いてください。"
+                f"系統: {tag or '指定なし'}\n"
+                + (f"前提:\n{premise}\n\n" if premise else "")
+                + f"依頼内容:\n{body[:3600]}\n\n"
+                "上記への下書きを書いてください。\n\n"
+                f"{spec}"
             )
             try:
                 counters["req"] += 1
