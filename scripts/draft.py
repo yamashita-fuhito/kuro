@@ -65,6 +65,8 @@ DEFAULT_SPEC = (
     "数値・日付・URLは要確認へ。"
 )
 TAG_RE = re.compile(r"^\s*[\[［【]\s*(提案|改善|発信|学習)\s*[\]］】]\s*")
+ARTIFACT_RE = re.compile(r"^\s*[\[［【]\s*成果物\s*[:：]")
+DEST_RE = re.compile(r"^\s*[\[［【]\s*(青|黄|黒|緑|紫)\s*[\]］】]\s*")
 
 PREMISES = {
     "発信": (
@@ -194,6 +196,7 @@ def get_or_create_daily_issue(s: requests.Session, repo: str, day: str) -> dict:
         "| 電話 | `03-1234-5678` → `［電話］` ／ `090-1234-5678` → `［電話］` |\n\n"
         "`年末` `来月` など相対表現はそのままでよい。\n\n"
         "タグ無しでも生成するが、出力の形が汎用になり精度が落ちる。\n\n"
+        "先頭に `[青]` `[黄]` `[黒]` `[緑]` `[紫]` の宛先を付けられる（無ければ青扱い）。成果物の貼り戻しは `[成果物:黄]` の形で。\n\n"
         "5件は上限。**明朝読める数だけ**出す。下書きは必ず未検証。"
         "確認と投稿は朝に人が行う。採用は `approved`。\n"
     )
@@ -217,7 +220,7 @@ def pending_comments(comments: list) -> list:
     pending: list = []
     for c in comments:
         body = c.get("body") or ""
-        if DRAFT_MARKER in body or BLOCK_MARKER in body:
+        if DRAFT_MARKER in body or BLOCK_MARKER in body or ARTIFACT_RE.match(body):
             if pending:
                 pending.pop()
             continue
@@ -355,6 +358,7 @@ def main() -> int:
         "b_price": 0,
         "b_phone": 0,
         "b_postal": 0,
+        "skip_other": 0,
     }
     result = "ok"
     streak = 0
@@ -380,6 +384,14 @@ def main() -> int:
         for idx, c in enumerate(todo):
             body = (c.get("body") or "").strip()
             author = (c.get("user") or {}).get("login", "?")
+            m = DEST_RE.match(body)
+            dest = m.group(1) if m else "青"
+            if m:
+                body = body[m.end():]
+            if dest != "青":
+                counters["skip_other"] += 1
+                log(f"[skip] @{author}: 宛先[{dest}]は朝キュー行き")
+                continue
             tag, body = parse_tag(body)
             if not body:
                 continue
